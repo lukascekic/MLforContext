@@ -144,7 +144,7 @@ class EmbeddingSearchEngine(SearchEngine):
         self.use_gpu = use_gpu and torch.cuda.is_available()
         self.normalize = normalize
 
-    def build_index(self, corpus: List[str], batch_size: int = 32, index_type: str = 'flat'):
+    def build_index(self, corpus: List[str], batch_size: int = 32, index_type: str = 'flat', **index_params):
         """
         Build search index with specified type.
 
@@ -152,6 +152,9 @@ class EmbeddingSearchEngine(SearchEngine):
             corpus: Document corpus
             batch_size: Batch size for encoding
             index_type: Type of Faiss index ('flat', 'ivf', 'hnsw')
+            **index_params: Additional parameters for index configuration
+                - For IVF: nlist (number of clusters), nprobe (search depth)
+                - For HNSW: M (graph connectivity), efSearch (search depth)
         """
         self.corpus = corpus
         logger.info(f"Encoding {len(corpus)} documents")
@@ -165,14 +168,22 @@ class EmbeddingSearchEngine(SearchEngine):
             self.index = faiss.IndexFlatIP(embedding_dim)
         elif index_type == 'ivf':
             # IVF for larger datasets
-            nlist = min(100, len(corpus) // 10)
+            nlist = index_params.get('nlist', min(100, len(corpus) // 10))
             quantizer = faiss.IndexFlatIP(embedding_dim)
             self.index = faiss.IndexIVFFlat(quantizer, embedding_dim, nlist)
             # Train index
             self.index.train(self.corpus_embeddings)
+            # Set nprobe if provided
+            if 'nprobe' in index_params:
+                self.index.nprobe = index_params['nprobe']
+            logger.info(f"IVF index: nlist={nlist}, nprobe={self.index.nprobe}")
         elif index_type == 'hnsw':
             # HNSW for fast approximate search
-            self.index = faiss.IndexHNSWFlat(embedding_dim, 32)
+            M = index_params.get('M', 32)
+            self.index = faiss.IndexHNSWFlat(embedding_dim, M)
+            # Set efSearch if provided (after adding vectors)
+            self.hnsw_efSearch = index_params.get('efSearch', 64)
+            logger.info(f"HNSW index: M={M}")
         else:
             raise ValueError(f"Unknown index type: {index_type}")
 
@@ -181,6 +192,12 @@ class EmbeddingSearchEngine(SearchEngine):
             faiss.normalize_L2(self.corpus_embeddings)
 
         self.index.add(self.corpus_embeddings)
+
+        # Set HNSW search parameter after adding vectors
+        if index_type == 'hnsw' and hasattr(self, 'hnsw_efSearch'):
+            faiss.ParameterSpace().set_index_parameter(self.index, "efSearch", self.hnsw_efSearch)
+            logger.info(f"HNSW efSearch set to {self.hnsw_efSearch}")
+
         logger.info(f"Index built: {index_type} with {self.index.ntotal} vectors")
 
     def batch_search(self, queries: List[str], top_k: int = 10) -> List[List[Tuple[int, float]]]:
