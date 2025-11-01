@@ -1,0 +1,479 @@
+"""
+Hard Negative Mining for improved fine-tuning.
+
+This module implements hard negative mining techniques to enhance model training
+by focusing on difficult examples that the model struggles with.
+"""
+
+import logging
+import numpy as np
+import torch
+from typing import List, Tuple, Dict, Optional
+from sentence_transformers import SentenceTransformer, InputExample
+from sentence_transformers import losses, evaluation
+from torch.utils.data import DataLoader
+import random
+from collections import defaultdict
+import faiss
+
+logger = logging.getLogger(__name__)
+
+
+class HardNegativeMiner:
+    """
+    Mines hard negatives for contrastive learning.
+
+    Hard negatives are examples that are similar to the query but are not
+    relevant, making them challenging for the model to distinguish.
+    """
+
+    def __init__(self,
+                 model: SentenceTransformer,
+                 corpus: List[str],
+                 mining_strategy: str = 'semi_hard'):
+        """
+        Initialize the hard negative miner.
+
+        Args:
+            model: The current model for encoding
+            corpus: The full corpus of code snippets
+            mining_strategy: Strategy for mining ('random', 'hard', 'semi_hard')
+        """
+        self.model = model
+        self.corpus = corpus
+        self.mining_strategy = mining_strategy
+        self.corpus_embeddings = None
+        self.index = None
+
+        logger.info(f"Initialized HardNegativeMiner with strategy: {mining_strategy}")
+
+    def build_index(self, batch_size: int = 32):
+        """
+        Build FAISS index for efficient hard negative mining.
+
+        Args:
+            batch_size: Batch size for encoding corpus
+        """
+        logger.info(f"Building index for {len(self.corpus)} documents")
+
+        # Encode entire corpus
+        self.corpus_embeddings = self.model.encode(
+            self.corpus,
+            batch_size=batch_size,
+            show_progress_bar=False,
+            convert_to_numpy=True
+        )
+
+        # Normalize for cosine similarity
+        faiss.normalize_L2(self.corpus_embeddings)
+
+        # Build FAISS index
+        dimension = self.corpus_embeddings.shape[1]
+        self.index = faiss.IndexFlatIP(dimension)
+        self.index.add(self.corpus_embeddings)
+
+        logger.info(f"Index built with {self.index.ntotal} vectors")
+
+    def mine_hard_negatives(self,
+                           query: str,
+                           positive_idx: int,
+                           num_negatives: int = 5,
+                           top_k: int = 100) -> List[int]:
+        """
+        Mine hard negatives for a given query-positive pair.
+
+        Args:
+            query: The search query
+            positive_idx: Index of the positive (relevant) code snippet
+            num_negatives: Number of hard negatives to mine
+            top_k: Consider top-k most similar for mining
+
+        Returns:
+            List of indices for hard negative examples
+        """
+        if self.index is None:
+            raise ValueError("Index not built. Call build_index first.")
+
+        # Encode query
+        query_embedding = self.model.encode([query], convert_to_numpy=True)
+        faiss.normalize_L2(query_embedding)
+
+        # Search for most similar documents
+        scores, indices = self.index.search(query_embedding, top_k)
+
+        # Remove positive example from candidates
+        candidates = [(idx, score) for idx, score in zip(indices[0], scores[0])
+                     if idx != positive_idx]
+
+        # Select negatives based on strategy
+        if self.mining_strategy == 'hard':
+            # Select the most similar (hardest) negatives
+            negatives = [idx for idx, _ in candidates[:num_negatives]]
+        elif self.mining_strategy == 'semi_hard':
+            # Select moderately hard negatives (not too easy, not too hard)
+            # Take from middle of the ranking
+            start_idx = min(10, len(candidates) // 4)
+            end_idx = min(start_idx + num_negatives * 2, len(candidates))
+            semi_hard_candidates = candidates[start_idx:end_idx]
+            if len(semi_hard_candidates) >= num_negatives:
+                selected = random.sample(semi_hard_candidates, num_negatives)
+                negatives = [idx for idx, _ in selected]
+            else:
+                negatives = [idx for idx, _ in semi_hard_candidates]
+        else:  # random
+            # Random negatives from the corpus
+            all_indices = list(range(len(self.corpus)))
+            all_indices.remove(positive_idx)
+            negatives = random.sample(all_indices, min(num_negatives, len(all_indices)))
+
+        return negatives
+
+    def mine_batch_hard_negatives(self,
+                                 queries: List[str],
+                                 positive_indices: List[int],
+                                 num_negatives: int = 3) -> Dict[int, List[int]]:
+        """
+        Mine hard negatives for a batch of queries.
+
+        Args:
+            queries: List of queries
+            positive_indices: List of positive example indices
+            num_negatives: Number of negatives per query
+
+        Returns:
+            Dictionary mapping query index to list of negative indices
+        """
+        hard_negatives = {}
+
+        for i, (query, pos_idx) in enumerate(zip(queries, positive_indices)):
+            try:
+                negatives = self.mine_hard_negatives(query, pos_idx, num_negatives)
+                hard_negatives[i] = negatives
+            except Exception as e:
+                logger.warning(f"Failed to mine negatives for query {i}: {e}")
+                # Fallback to random negatives
+                all_indices = list(range(len(self.corpus)))
+                all_indices.remove(pos_idx)
+                hard_negatives[i] = random.sample(all_indices,
+                                                min(num_negatives, len(all_indices)))
+
+        return hard_negatives
+
+    def update_model(self, new_model: SentenceTransformer):
+        """
+        Update the model used for mining (after training iterations).
+
+        Args:
+            new_model: Updated model
+        """
+        self.model = new_model
+        # Rebuild index with new embeddings
+        self.build_index()
+
+
+class HardNegativeFineTuner:
+    """
+    Fine-tuner that uses hard negative mining for improved training.
+
+    Extends the basic fine-tuning with dynamic hard negative selection
+    to make the model focus on difficult examples.
+    """
+
+    def __init__(self,
+                 model_name: str = 'sentence-transformers/all-MiniLM-L6-v2',
+                 mining_strategy: str = 'semi_hard',
+                 num_hard_negatives: int = 3,
+                 refresh_interval: int = 100):
+        """
+        Initialize the fine-tuner with hard negative mining.
+
+        Args:
+            model_name: Base model to fine-tune
+            mining_strategy: Strategy for mining negatives
+            num_hard_negatives: Number of hard negatives per positive
+            refresh_interval: Refresh hard negatives every N steps
+        """
+        self.model = SentenceTransformer(model_name)
+        self.mining_strategy = mining_strategy
+        self.num_hard_negatives = num_hard_negatives
+        self.refresh_interval = refresh_interval
+        self.miner = None
+
+        logger.info(f"Initialized HardNegativeFineTuner with {mining_strategy} strategy")
+
+    def prepare_training_data(self,
+                             queries: List[str],
+                             corpus: List[str],
+                             relevance: Dict[str, List[int]]) -> List[InputExample]:
+        """
+        Prepare training data with initial hard negatives.
+
+        Args:
+            queries: List of queries
+            corpus: List of code snippets
+            relevance: Relevance mapping
+
+        Returns:
+            List of InputExample objects for training
+        """
+        # Initialize miner
+        self.miner = HardNegativeMiner(self.model, corpus, self.mining_strategy)
+        self.miner.build_index()
+
+        examples = []
+
+        for query in queries:
+            if query in relevance and relevance[query]:
+                positive_idx = relevance[query][0]  # Use first relevant as positive
+
+                # Mine hard negatives
+                negative_indices = self.miner.mine_hard_negatives(
+                    query, positive_idx, self.num_hard_negatives
+                )
+
+                # Create training example
+                # For MultipleNegativesRankingLoss, we need (query, positive, negative)
+                texts = [query, corpus[positive_idx]]
+                texts.extend([corpus[idx] for idx in negative_indices])
+
+                example = InputExample(texts=texts)
+                examples.append(example)
+
+        logger.info(f"Created {len(examples)} training examples with hard negatives")
+        return examples
+
+    def create_dynamic_dataloader(self,
+                                queries: List[str],
+                                corpus: List[str],
+                                relevance: Dict[str, List[int]],
+                                batch_size: int = 16) -> DataLoader:
+        """
+        Create a dataloader that refreshes hard negatives periodically.
+
+        Args:
+            queries: Training queries
+            corpus: Code corpus
+            relevance: Relevance mapping
+            batch_size: Batch size for training
+
+        Returns:
+            DataLoader with hard negative examples
+        """
+        # Prepare initial examples
+        examples = self.prepare_training_data(queries, corpus, relevance)
+
+        # Store data for refreshing
+        self.queries = queries
+        self.corpus = corpus
+        self.relevance = relevance
+
+        return DataLoader(examples, shuffle=True, batch_size=batch_size)
+
+    def train(self,
+             train_dataloader: DataLoader,
+             epochs: int = 5,
+             warmup_steps: int = 100,
+             evaluation_steps: int = 500,
+             output_path: str = './models/hard_negative_model',
+             dev_evaluator: Optional[evaluation.SentenceEvaluator] = None):
+        """
+        Train the model with hard negative mining.
+
+        Args:
+            train_dataloader: DataLoader with training examples
+            epochs: Number of training epochs
+            warmup_steps: Warmup steps for learning rate
+            evaluation_steps: Evaluate every N steps
+            output_path: Path to save model
+            dev_evaluator: Optional evaluator for validation
+        """
+        # Use MultipleNegativesRankingLoss for hard negatives
+        train_loss = losses.MultipleNegativesRankingLoss(self.model)
+
+        # Track training progress
+        training_steps = len(train_dataloader) * epochs
+        logger.info(f"Starting training for {epochs} epochs ({training_steps} steps)")
+
+        # Custom training loop with hard negative refresh
+        global_step = 0
+        best_score = -1
+
+        for epoch in range(epochs):
+            logger.info(f"Epoch {epoch + 1}/{epochs}")
+
+            # Refresh hard negatives periodically
+            if epoch > 0 and epoch % 2 == 0:
+                logger.info("Refreshing hard negatives with updated model")
+                self.miner.update_model(self.model)
+                examples = self.prepare_training_data(
+                    self.queries, self.corpus, self.relevance
+                )
+                train_dataloader = DataLoader(
+                    examples, shuffle=True, batch_size=train_dataloader.batch_size
+                )
+
+            # Training loop
+            self.model.fit(
+                train_objectives=[(train_dataloader, train_loss)],
+                epochs=1,
+                warmup_steps=warmup_steps if epoch == 0 else 0,
+                evaluator=dev_evaluator,
+                evaluation_steps=evaluation_steps,
+                output_path=output_path,
+                save_best_model=True,
+                show_progress_bar=True
+            )
+
+            global_step += len(train_dataloader)
+
+            # Evaluate after each epoch
+            if dev_evaluator:
+                score = dev_evaluator(self.model, output_path, epoch, global_step)
+                if score > best_score:
+                    best_score = score
+                    logger.info(f"New best score: {score:.4f}")
+
+        logger.info(f"Training completed. Best score: {best_score:.4f}")
+        return self.model
+
+    def train_with_progressive_difficulty(self,
+                                         queries: List[str],
+                                         corpus: List[str],
+                                         relevance: Dict[str, List[int]],
+                                         epochs: int = 10,
+                                         batch_size: int = 16,
+                                         output_path: str = './models/hard_negative_model',
+                                         dev_evaluator: Optional[evaluation.SentenceEvaluator] = None,
+                                         evaluation_steps: int = 500):
+        """
+        Train with progressive difficulty: start with random, then semi-hard, then hard.
+
+        Args:
+            queries: Training queries
+            corpus: Code corpus
+            relevance: Relevance mapping
+            epochs: Total epochs
+            batch_size: Batch size
+            output_path: Model save path
+            dev_evaluator: Optional evaluator for validation
+            evaluation_steps: Evaluate every N steps
+        """
+        strategies = ['random', 'semi_hard', 'hard']
+        epochs_per_strategy = epochs // len(strategies)
+
+        for strategy in strategies:
+            logger.info(f"Training phase: {strategy} negatives")
+            self.mining_strategy = strategy
+
+            if self.miner:
+                self.miner.mining_strategy = strategy
+
+            # Create dataloader with current strategy
+            train_dataloader = self.create_dynamic_dataloader(
+                queries, corpus, relevance, batch_size
+            )
+
+            # Train for this phase
+            self.train(
+                train_dataloader,
+                epochs=epochs_per_strategy,
+                output_path=f"{output_path}_{strategy}",
+                dev_evaluator=dev_evaluator,
+                evaluation_steps=evaluation_steps
+            )
+
+        # Save final model
+        self.model.save(output_path)
+        logger.info(f"Progressive training completed. Model saved to {output_path}")
+
+        return self.model
+
+
+def compare_training_strategies(queries: List[str],
+                               corpus: List[str],
+                               relevance: Dict[str, List[int]],
+                               base_model: str = 'sentence-transformers/all-MiniLM-L6-v2') -> Dict:
+    """
+    Compare different hard negative mining strategies.
+
+    Args:
+        queries: Training queries
+        corpus: Code corpus
+        relevance: Relevance mapping
+        base_model: Base model name
+
+    Returns:
+        Dictionary with results for each strategy
+    """
+    results = {}
+
+    for strategy in ['random', 'semi_hard', 'hard']:
+        logger.info(f"Testing strategy: {strategy}")
+
+        tuner = HardNegativeFineTuner(
+            model_name=base_model,
+            mining_strategy=strategy,
+            num_hard_negatives=3
+        )
+
+        # Create training data
+        dataloader = tuner.create_dynamic_dataloader(
+            queries[:100],  # Use subset for comparison
+            corpus,
+            relevance,
+            batch_size=16
+        )
+
+        # Train briefly
+        model = tuner.train(
+            dataloader,
+            epochs=2,
+            output_path=f'./models/test_{strategy}'
+        )
+
+        # Store results
+        results[strategy] = {
+            'model': model,
+            'strategy': strategy
+        }
+
+    return results
+
+
+if __name__ == "__main__":
+    # Test the module
+    logging.basicConfig(level=logging.INFO)
+
+    # Sample data
+    sample_queries = [
+        "function to parse JSON",
+        "read file from disk",
+        "sort array in ascending order"
+    ]
+
+    sample_corpus = [
+        "def parse_json(text): return json.loads(text)",
+        "def read_file(path): return open(path).read()",
+        "def sort_array(arr): return sorted(arr)",
+        "def write_file(path, content): open(path, 'w').write(content)",
+        "def parse_xml(text): return xml.parse(text)"
+    ]
+
+    sample_relevance = {
+        sample_queries[0]: [0, 4],
+        sample_queries[1]: [1],
+        sample_queries[2]: [2]
+    }
+
+    # Test hard negative mining
+    model = SentenceTransformer('all-MiniLM-L6-v2')
+    miner = HardNegativeMiner(model, sample_corpus, 'semi_hard')
+    miner.build_index()
+
+    negatives = miner.mine_hard_negatives(sample_queries[0], 0, num_negatives=2)
+    print(f"Hard negatives for '{sample_queries[0]}': {negatives}")
+
+    # Test fine-tuner
+    tuner = HardNegativeFineTuner(mining_strategy='semi_hard')
+    examples = tuner.prepare_training_data(sample_queries, sample_corpus, sample_relevance)
+    print(f"Created {len(examples)} training examples")
