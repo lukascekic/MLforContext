@@ -14,8 +14,26 @@ from torch.utils.data import DataLoader
 from sentence_transformers import SentenceTransformer, InputExample, losses
 from sentence_transformers.evaluation import InformationRetrievalEvaluator
 import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
 
 logger = logging.getLogger(__name__)
+
+
+class LossLogger:
+    """Callback to log training loss at each step."""
+
+    def __init__(self):
+        self.losses = []
+        self.steps = []
+        self.current_step = 0
+
+    def __call__(self, score, epoch, steps):
+        """Called after each training step."""
+        self.current_step += 1
+        self.steps.append(self.current_step)
+        self.losses.append(score)
+        return False  # Don't stop training
 
 
 class FineTuner:
@@ -41,6 +59,7 @@ class FineTuner:
         self.device = 'cuda' if use_gpu and torch.cuda.is_available() else 'cpu'
         self.model = None
         self.training_history = []
+        self.loss_logger = LossLogger()
 
     def load_model(self):
         """Load the pre-trained model."""
@@ -117,7 +136,8 @@ class FineTuner:
              output_path: str = 'models/finetuned',
              evaluator: Optional[InformationRetrievalEvaluator] = None,
              evaluation_steps: int = 1000,
-             save_best: bool = True):
+             save_best: bool = True,
+             log_losses: bool = True):
         """
         Fine-tune the model.
 
@@ -130,6 +150,7 @@ class FineTuner:
             evaluator: Optional evaluator for validation
             evaluation_steps: Evaluate every N steps
             save_best: Save best model based on validation
+            log_losses: Whether to log and save training losses
         """
         if self.model is None:
             self.load_model()
@@ -141,9 +162,20 @@ class FineTuner:
             batch_size=batch_size
         )
 
-        # Set up loss function
-        # MultipleNegativesRankingLoss uses in-batch negatives
+        # Set up loss function with logging wrapper
         train_loss = losses.MultipleNegativesRankingLoss(self.model)
+
+        if log_losses:
+            # Wrap the loss to capture values
+            original_forward = train_loss.forward
+            losses_list = []
+
+            def logging_forward(*args, **kwargs):
+                loss_value = original_forward(*args, **kwargs)
+                losses_list.append(loss_value.item())
+                return loss_value
+
+            train_loss.forward = logging_forward
 
         # Calculate training steps
         steps_per_epoch = len(train_dataloader)
@@ -168,7 +200,70 @@ class FineTuner:
             show_progress_bar=True
         )
 
+        # Save loss history
+        if log_losses and losses_list:
+            self.training_history = losses_list
+            self._save_loss_curves(output_path, losses_list, steps_per_epoch)
+
         logger.info(f"Training complete. Model saved to {output_path}")
+
+    def _save_loss_curves(self, output_path: str, losses: List[float], steps_per_epoch: int):
+        """
+        Save training loss data and generate plots.
+
+        Args:
+            output_path: Directory to save results
+            losses: List of loss values per step
+            steps_per_epoch: Number of steps in each epoch
+        """
+        output_dir = Path(output_path)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        # Save raw loss data
+        df = pd.DataFrame({
+            'step': list(range(1, len(losses) + 1)),
+            'loss': losses,
+            'epoch': [(i // steps_per_epoch) for i in range(len(losses))]
+        })
+        csv_path = output_dir / 'training_loss.csv'
+        df.to_csv(csv_path, index=False)
+        logger.info(f"Training losses saved to {csv_path}")
+
+        # Generate and save plot
+        plt.figure(figsize=(10, 6))
+        plt.plot(df['step'], df['loss'], alpha=0.6, linewidth=0.8)
+
+        # Add smoothed line
+        window = min(50, len(losses) // 10)
+        if window > 1:
+            smoothed = df['loss'].rolling(window=window, center=True).mean()
+            plt.plot(df['step'], smoothed, linewidth=2, label=f'Smoothed (window={window})')
+
+        plt.xlabel('Training Step')
+        plt.ylabel('Loss')
+        plt.title('Training Loss Over Time')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+
+        plot_path = output_dir / 'training_loss.png'
+        plt.savefig(plot_path, dpi=150, bbox_inches='tight')
+        plt.close()
+        logger.info(f"Loss plot saved to {plot_path}")
+
+        # Also create per-epoch average plot
+        epoch_avg = df.groupby('epoch')['loss'].mean().reset_index()
+
+        plt.figure(figsize=(10, 6))
+        plt.plot(epoch_avg['epoch'], epoch_avg['loss'], marker='o', linewidth=2)
+        plt.xlabel('Epoch')
+        plt.ylabel('Average Loss')
+        plt.title('Average Training Loss per Epoch')
+        plt.grid(True, alpha=0.3)
+
+        epoch_plot_path = output_dir / 'training_loss_per_epoch.png'
+        plt.savefig(epoch_plot_path, dpi=150, bbox_inches='tight')
+        plt.close()
+        logger.info(f"Epoch loss plot saved to {epoch_plot_path}")
 
     def save_training_info(self,
                           output_path: str,

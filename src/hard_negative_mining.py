@@ -15,6 +15,9 @@ from torch.utils.data import DataLoader
 import random
 from collections import defaultdict
 import faiss
+import pandas as pd
+import matplotlib.pyplot as plt
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -182,8 +185,7 @@ class HardNegativeFineTuner:
     def __init__(self,
                  model_name: str = 'sentence-transformers/all-MiniLM-L6-v2',
                  mining_strategy: str = 'semi_hard',
-                 num_hard_negatives: int = 3,
-                 refresh_interval: int = 100):
+                 num_hard_negatives: int = 3):
         """
         Initialize the fine-tuner with hard negative mining.
 
@@ -191,12 +193,10 @@ class HardNegativeFineTuner:
             model_name: Base model to fine-tune
             mining_strategy: Strategy for mining negatives
             num_hard_negatives: Number of hard negatives per positive
-            refresh_interval: Refresh hard negatives every N steps
         """
         self.model = SentenceTransformer(model_name)
         self.mining_strategy = mining_strategy
         self.num_hard_negatives = num_hard_negatives
-        self.refresh_interval = refresh_interval
         self.miner = None
 
         logger.info(f"Initialized HardNegativeFineTuner with {mining_strategy} strategy")
@@ -275,7 +275,9 @@ class HardNegativeFineTuner:
              warmup_steps: int = 100,
              evaluation_steps: int = 500,
              output_path: str = './models/hard_negative_model',
-             dev_evaluator: Optional[evaluation.SentenceEvaluator] = None):
+             dev_evaluator: Optional[evaluation.SentenceEvaluator] = None,
+             log_losses: bool = True,
+             show_progress_bar: bool = False):
         """
         Train the model with hard negative mining.
 
@@ -286,55 +288,87 @@ class HardNegativeFineTuner:
             evaluation_steps: Evaluate every N steps
             output_path: Path to save model
             dev_evaluator: Optional evaluator for validation
+            log_losses: Whether to log and save training losses
+            show_progress_bar: Whether to show progress bars during training
         """
         # Use MultipleNegativesRankingLoss for hard negatives
         train_loss = losses.MultipleNegativesRankingLoss(self.model)
+
+        # Wrap loss to capture values if logging enabled
+        all_losses = []
+        if log_losses:
+            original_forward = train_loss.forward
+
+            def logging_forward(*args, **kwargs):
+                loss_value = original_forward(*args, **kwargs)
+                all_losses.append(loss_value.item())
+                return loss_value
+
+            train_loss.forward = logging_forward
 
         # Track training progress
         training_steps = len(train_dataloader) * epochs
         logger.info(f"Starting training for {epochs} epochs ({training_steps} steps)")
 
-        # Custom training loop with hard negative refresh
-        global_step = 0
-        best_score = -1
+        # Train with single fit() call like fine_tuning.py
+        self.model.fit(
+            train_objectives=[(train_dataloader, train_loss)],
+            epochs=epochs,
+            warmup_steps=warmup_steps,
+            evaluator=dev_evaluator,
+            evaluation_steps=evaluation_steps,
+            output_path=output_path,
+            save_best_model=True,
+            show_progress_bar=show_progress_bar
+        )
 
-        for epoch in range(epochs):
-            logger.info(f"Epoch {epoch + 1}/{epochs}")
+        # Save loss curves
+        if log_losses and all_losses:
+            self._save_loss_curves(output_path, all_losses, len(train_dataloader))
 
-            # Refresh hard negatives periodically
-            if epoch > 0 and epoch % 2 == 0:
-                logger.info("Refreshing hard negatives with updated model")
-                self.miner.update_model(self.model)
-                examples = self.prepare_training_data(
-                    self.queries, self.corpus, self.relevance
-                )
-                train_dataloader = DataLoader(
-                    examples, shuffle=True, batch_size=train_dataloader.batch_size
-                )
-
-            # Training loop
-            self.model.fit(
-                train_objectives=[(train_dataloader, train_loss)],
-                epochs=1,
-                warmup_steps=warmup_steps if epoch == 0 else 0,
-                evaluator=dev_evaluator,
-                evaluation_steps=evaluation_steps,
-                output_path=output_path,
-                save_best_model=True,
-                show_progress_bar=True
-            )
-
-            global_step += len(train_dataloader)
-
-            # Evaluate after each epoch
-            if dev_evaluator:
-                score = dev_evaluator(self.model, output_path, epoch, global_step)
-                if score > best_score:
-                    best_score = score
-                    logger.info(f"New best score: {score:.4f}")
-
-        logger.info(f"Training completed. Best score: {best_score:.4f}")
+        logger.info("Training completed.")
         return self.model
+
+    def _save_loss_curves(self, output_path: str, losses: List[float], steps_per_epoch: int):
+        """Save training loss data and plots."""
+        output_dir = Path(output_path)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        # Save CSV
+        df = pd.DataFrame({
+            'step': list(range(1, len(losses) + 1)),
+            'loss': losses,
+            'epoch': [(i // steps_per_epoch) for i in range(len(losses))]
+        })
+        df.to_csv(output_dir / 'training_loss.csv', index=False)
+
+        # Generate plots
+        plt.figure(figsize=(10, 6))
+        plt.plot(df['step'], df['loss'], alpha=0.6, linewidth=0.8)
+        window = min(50, len(losses) // 10)
+        if window > 1:
+            smoothed = df['loss'].rolling(window=window, center=True).mean()
+            plt.plot(df['step'], smoothed, linewidth=2, label=f'Smoothed (window={window})')
+        plt.xlabel('Training Step')
+        plt.ylabel('Loss')
+        plt.title('Training Loss Over Time')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.savefig(output_dir / 'training_loss.png', dpi=150, bbox_inches='tight')
+        plt.close()
+
+        # Per-epoch plot
+        epoch_avg = df.groupby('epoch')['loss'].mean().reset_index()
+        plt.figure(figsize=(10, 6))
+        plt.plot(epoch_avg['epoch'], epoch_avg['loss'], marker='o', linewidth=2)
+        plt.xlabel('Epoch')
+        plt.ylabel('Average Loss')
+        plt.title('Average Training Loss per Epoch')
+        plt.grid(True, alpha=0.3)
+        plt.savefig(output_dir / 'training_loss_per_epoch.png', dpi=150, bbox_inches='tight')
+        plt.close()
+
+        logger.info(f"Loss curves saved to {output_dir}")
 
     def train_with_progressive_difficulty(self,
                                          queries: List[str],
@@ -344,25 +378,48 @@ class HardNegativeFineTuner:
                                          batch_size: int = 16,
                                          output_path: str = './models/hard_negative_model',
                                          dev_evaluator: Optional[evaluation.SentenceEvaluator] = None,
-                                         evaluation_steps: int = 500):
+                                         evaluation_steps: int = 500,
+                                         log_losses: bool = True,
+                                         strategies: Optional[List[str]] = None,
+                                         epochs_per_strategy: Optional[List[int]] = None,
+                                         show_progress_bar: bool = True):
         """
-        Train with progressive difficulty: start with random, then semi-hard, then hard.
+        Train with progressive difficulty using a curriculum of different mining strategies.
 
         Args:
             queries: Training queries
             corpus: Code corpus
             relevance: Relevance mapping
-            epochs: Total epochs
+            epochs: Total epochs (only used if epochs_per_strategy not specified)
             batch_size: Batch size
             output_path: Model save path
             dev_evaluator: Optional evaluator for validation
             evaluation_steps: Evaluate every N steps
+            log_losses: Whether to log and save training losses
+            strategies: List of strategies to use in order (default: ['random', 'semi_hard', 'hard'])
+            epochs_per_strategy: Epochs for each strategy (default: split epochs evenly)
+            show_progress_bar: Whether to show progress bars during training
         """
-        strategies = ['random', 'semi_hard', 'hard']
-        epochs_per_strategy = epochs // len(strategies)
+        if strategies is None:
+            strategies = ['random', 'semi_hard', 'hard']
 
-        for strategy in strategies:
-            logger.info(f"Training phase: {strategy} negatives")
+        if epochs_per_strategy is None:
+            # Split epochs evenly across strategies
+            base_epochs = epochs // len(strategies)
+            epochs_per_strategy = [base_epochs] * len(strategies)
+            # Add remaining epochs to last strategy
+            remainder = epochs % len(strategies)
+            epochs_per_strategy[-1] += remainder
+
+        if len(strategies) != len(epochs_per_strategy):
+            raise ValueError(f"Length mismatch: {len(strategies)} strategies but {len(epochs_per_strategy)} epoch counts")
+
+        all_losses = []
+        loss_metadata = []
+
+        for i, strategy in enumerate(strategies):
+            strategy_epochs = epochs_per_strategy[i]
+            logger.info(f"Training phase {i+1}/{len(strategies)}: {strategy} negatives ({strategy_epochs} epochs)")
             self.mining_strategy = strategy
 
             if self.miner:
@@ -376,10 +433,13 @@ class HardNegativeFineTuner:
             # Train for this phase
             self.train(
                 train_dataloader,
-                epochs=epochs_per_strategy,
+                epochs=strategy_epochs,
+                warmup_steps=100 if i == 0 else 0,  # Only warmup on first phase
                 output_path=f"{output_path}_{strategy}",
                 dev_evaluator=dev_evaluator,
-                evaluation_steps=evaluation_steps
+                evaluation_steps=evaluation_steps,
+                log_losses=log_losses,
+                show_progress_bar=show_progress_bar
             )
 
         # Save final model
