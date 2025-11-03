@@ -2,10 +2,12 @@
 
 A code search engine that retrieves relevant Python code snippets based on natural language queries. Built for the CoSQA dataset using sentence transformers, fine-tuning, and hard negative mining.
 
+This project was the assessment task for a JetBrains internship application.
+
 ## Project Structure
 
 ```
-app/
+MLforContext/
 ├── src/                         # Core implementation modules
 │   ├── data_loader.py           # CoSQA dataset loading and preprocessing
 │   ├── search_engine.py         # Embedding-based search with Faiss
@@ -16,8 +18,8 @@ app/
 ├── notebooks/
 │   ├── final_report.ipynb                 # Results using gonglinyuan/CoSQA (604 examples)
 │   ├── final_report_coir_dataset.ipynb    # Results using CoIR-Retrieval/cosqa (500 examples)
-│   ├── kaggle_finetuning.ipynb            # Training notebook (run on Kaggle)
-│   └── kaggle_hard_negative_mining.ipynb
+│   ├── finetuned-kaggle.ipynb             # Training notebook (run on Kaggle)
+│   └── hard_negative_mining_kaggle.ipynb
 ├── data/                        # CoSQA dataset (Hugging Face datasets format)
 │   ├── dataset_dict.json        # Dataset metadata
 │   ├── train/                   # Training split
@@ -43,12 +45,12 @@ The CoSQA dataset is not included in the repository.
 - **CoIR-Retrieval/cosqa** (BEIR format): Separate corpus and queries, 500 validation examples
 - **gonglinyuan/CoSQA** (simplified): Combined query-code pairs, 604 validation examples
 
-Since all training and evaluation was completed on the 604-example validation set, I kept it for consistency rather than re-running all experiments hours before submission. Key dataset properties:
+All models were trained on the training split. Since all evaluation had been done on the 604-example validation split of `gonglinyuan/CoSQA`, I kept it for consistency rather than re-running all experiments hours before submission. Key dataset properties:
 - Same 20,000 training query-code pairs
 - Same Python code snippets and natural language queries from CoSQA
 - Validation difference: 604 vs 500 examples
 
-**Results on both datasets:** After discovering this, I added support for the CoIR format and re-ran the full evaluation. The models achieve higher absolute scores on `CoIR-Retrieval/cosqa` (fewer examples, slightly easier), but the relative improvements between techniques are more pronounced on the 604-example set. Both notebooks (`final_report.ipynb` and `final_report_coir_dataset.ipynb`) contain identical analysis and visualizations, only the metrics differ.
+**Results on both datasets:** After discovering this, I added support for the CoIR format and re-ran the full evaluation. After 10 epochs of fine-tuning, NDCG@10 went from 0.807 to 0.877 on the 604-example set and from 0.849 to 0.945 on the 500-example `CoIR-Retrieval/cosqa` set. The two sets differ in size and format, so scores should be compared within one set, not across them. Both notebooks (`final_report.ipynb` and `final_report_coir_dataset.ipynb`) contain the same analysis and visualizations, only the metrics differ.
 
 ### Setup Instructions
 
@@ -66,22 +68,23 @@ dataset.save_to_disk("./data")
 I've added support for the official CoIR format. The code now works with both datasets without conversion:
 
 ```python
-# In your notebooks, simply change the import:
+# In the notebooks, use the CoIR loader:
 from src.data_loader_coir import CoIRCoSQADataset
 
 dataset = CoIRCoSQADataset()  # Auto-downloads from Hugging Face
 queries, corpus, relevance = dataset.prepare_for_retrieval('valid')
 ```
 
-Both loaders provide the same API (`prepare_for_retrieval`, `get_positive_pairs`), so switching between formats requires only changing the import statement.
+Both loaders provide `prepare_for_retrieval` and `get_positive_pairs`. Switching between formats means changing the import, the class (`CoSQADataset` or `CoIRCoSQADataset`) and the split name (`'validation'` or `'valid'`).
 
 ## Quick Start
 
 ### 1. Setup
 
 ```bash
-# Install dependencies
-pip install -r requirements.txt
+# Install dependencies. The datasets package is needed to download the dataset.
+# These versions work together with the pinned packages in requirements.txt.
+python -m pip install -r requirements.txt "datasets==2.13.2" "pyarrow==12.0.1" "fsspec==2023.6.0"
 ```
 
 ### 2. Download Pre-trained Models
@@ -89,12 +92,13 @@ pip install -r requirements.txt
 Trained models are hosted on Hugging Face due to their size:
 **https://huggingface.co/lukascekic/MLforContext/tree/main**
 
-```bash
-# Install Hugging Face CLI
-pip install huggingface_hub
-
+```python
 # Download all models to the models/ directory
-huggingface-cli download lukascekic/MLforContext --local-dir ./models
+from huggingface_hub import snapshot_download
+from shutil import copytree
+
+snapshot = snapshot_download("lukascekic/MLforContext")
+copytree(snapshot, "./models", dirs_exist_ok=True)
 ```
 
 **Models included:**
@@ -125,7 +129,7 @@ Both notebooks demonstrate:
 - Hard negative mining results
 - Complete comparison and analysis
 
-**Note:** The CoIR version shows higher absolute scores due to the easier 500-example validation set, while the gonglinyuan version (604 examples) shows more pronounced relative improvements between techniques.
+**Note:** Scores are higher on the 500-example CoIR set. Compare techniques within one notebook, not across the two.
 
 ## Training Models
 
