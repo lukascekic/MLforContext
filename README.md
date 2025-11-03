@@ -1,6 +1,6 @@
 # Code Search Engine - CoSQA Dataset
 
-A neural code search engine that retrieves relevant Python code snippets based on natural language queries. Built for the CoSQA dataset using sentence transformers, fine-tuning, and hard negative mining.
+A code search engine that retrieves relevant Python code snippets based on natural language queries. Built for the CoSQA dataset using sentence transformers, fine-tuning, and hard negative mining.
 
 ## Project Structure
 
@@ -17,12 +17,17 @@ app/
 │   ├── final_report.ipynb       # Main demonstration and results
 │   ├── kaggle_finetuning.ipynb  # Training notebook (run on Kaggle)
 │   └── kaggle_hard_negative_mining.ipynb
-├── data/                        # CoSQA dataset (train/validation JSON files)
-├── models/                      # Trained models
-│   ├── finetuned-code-search-model-10-epochs/
-│   ├── hard-negative-semi-hard/
-│   ├── hard-negative-hard-only/
-│   └── hard-negative-progressive/
+├── data/                        # CoSQA dataset (Hugging Face datasets format)
+│   ├── dataset_dict.json        # Dataset metadata
+│   ├── train/                   # Training split
+│   │   ├── data-00000-of-00001.arrow
+│   │   ├── dataset_info.json
+│   │   └── state.json
+│   └── validation/              # Validation split
+│       ├── data-00000-of-00001.arrow
+│       ├── dataset_info.json
+│       └── state.json
+├── models/                      # Trained models (download from Hugging Face)
 └── results/                     # Evaluation outputs and plots
 ```
 
@@ -35,7 +40,27 @@ app/
 pip install -r requirements.txt
 ```
 
-### 2. View Results
+### 2. Download Pre-trained Models
+
+Trained models are hosted on Hugging Face due to their size:
+**https://huggingface.co/lukascekic/MLforContext/tree/main**
+
+```bash
+# Install Hugging Face CLI
+pip install huggingface_hub
+
+# Download all models to the models/ directory
+huggingface-cli download lukascekic/MLforContext --local-dir ./models
+```
+
+**Models included:**
+- `finetuned-code-search-model-10-epochs/` - Base fine-tuned model (10 epochs)
+- `finetuned-code-search-model-20-epochs/` - Extended training (20 epochs)
+- `hard-negative-semi-hard/` - Hard negative mining (semi-hard strategy)
+- `hard-negative-hard-only/` - Hard negative mining (hard-only strategy)
+- `hard-negative-progressive/` - Hard negative mining (progressive strategy)
+
+### 3. View Results
 
 Open and run the main report notebook:
 
@@ -50,8 +75,6 @@ This notebook demonstrates:
 - Hard negative mining results
 - Complete comparison and analysis
 
-All trained models should be in the `models/` directory. The notebook loads pre-trained models and evaluates them on the CoSQA validation set.
-
 ## Training Models
 
 Training was performed on Kaggle for GPU access. If you want to retrain:
@@ -63,7 +86,48 @@ Training was performed on Kaggle for GPU access. If you want to retrain:
 
 Same process for `hard_negative_mining_kaggle.ipynb`.
 
+## Dataset Setup
+
+The CoSQA dataset is not included in the repository.
+
+### Dataset Choice
+
+**Note:** The task description specifies `CoIR-Retrieval/cosqa`. I initially downloaded `gonglinyuan/CoSQA` by mistake, discovering the difference only near the submission deadline. Both contain the same underlying CoSQA data, but in different formats:
+
+- **CoIR-Retrieval/cosqa** (BEIR format): Separate corpus and queries, 500 validation examples
+- **gonglinyuan/CoSQA** (simplified): Combined query-code pairs, 604 validation examples
+
+Since all training and evaluation was completed on the 604-example validation set, I kept it for consistency rather than re-running all experiments hours before submission. Key dataset properties:
+- Same 20,000 training query-code pairs
+- Same Python code snippets and natural language queries from CoSQA
+- Validation difference: 604 vs 500 examples
+
+### Setup Instructions
+
+**Option 1: gonglinyuan/CoSQA format (what I used)**
+```python
+from datasets import load_dataset
+
+# Download and save locally
+dataset = load_dataset("gonglinyuan/CoSQA")
+dataset.save_to_disk("./data")
+```
+
+**Option 2: CoIR-Retrieval/cosqa format (works directly now)**
+
+I've added support for the official CoIR format. The code now works with both datasets without conversion:
+
+```python
+# In your notebooks, simply change the import:
+from src.data_loader_coir import CoIRCoSQADataset
+
+dataset = CoIRCoSQADataset()  # Auto-downloads from Hugging Face
+queries, corpus, relevance = dataset.prepare_for_retrieval('valid')
+```
+
+Both loaders provide the same API (`prepare_for_retrieval`, `get_positive_pairs`), so switching between formats requires only changing the import statement.
 
 ## Notes
-- Models are not included in the repository due to size (download separately or retrain)
-- Training notebooks require GPU (free tier available on Kaggle)
+- Models are hosted on Hugging Face Hub due to GitHub's file size limitations
+- Training notebooks require GPU
+- Dataset should be downloaded separately - see Dataset Setup section above
